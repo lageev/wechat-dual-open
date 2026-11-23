@@ -29,6 +29,18 @@ sudo ln -sf /path/to/wechat-dual.sh /usr/local/bin/wechat-dual
 
 之后在终端输入 `wechat-dual` 即可启动。由于使用软链接，`git pull` 更新脚本后命令自动生效。
 
+## 图形界面
+
+macOS 窗口版和命令行共用 `~/.wechat-dual.conf`。安装、修复、卸载时会弹出系统密码框。构建需要 Xcode 命令行工具（没有的话先运行 `xcode-select --install`）。
+
+```bash
+./gui/build.sh
+open gui/WeChatDual.app
+
+# 也可以从脚本直接打开已构建的应用
+./wechat-dual.sh gui
+```
+
 > **注意：** 需要在真实的终端中执行（如 Terminal.app、iTerm2），在 IDE 内置终端中可能因无法输入 sudo 密码而失败。
 
 ### 可选：增强交互（gum）
@@ -52,17 +64,18 @@ brew install gum
   4) 卸载双开   删除双开微信
   5) 清理残留   清除已删除应用的配置记录
   6) 进阶更多   安装更多实例（学习调试）
+  7) 修改标识   为已有双开应用指定 Bundle ID
   0) 退出
 ```
 
-主界面顶部会常驻显示原版微信与所有双开实例的状态；选项 `3) 刷新状态` 仅重绘界面，不会重复打印一遍状态。
+主界面顶部会常驻显示原版微信与所有双开实例的状态（包含版本号与当前 Bundle ID）；选项 `3) 刷新状态` 仅重绘界面，不会重复打印一遍状态。
 
 ### 1) 安装双开
 
 首次使用，执行完整的三步配置：
 
 1. 复制 `WeChat.app` 为 `wechat2.app`
-2. 修改 `CFBundleIdentifier` 为 `com.fring.wechat` 避免进程冲突
+2. 修改 `CFBundleIdentifier`（默认 `com.fring.wechat`，支持自定义指定）避免进程冲突
 3. 重新签名应用绕过系统验证
 
 ### 2) 修复双开
@@ -102,6 +115,12 @@ brew install gum
 | 默认双开 | wechat2 | com.fring.wechat |
 | 进阶第2个 | wc1 | com.fring.wechat2 |
 | 进阶第3个 | wc2 | com.fring.wechat3 |
+
+安装时也支持自定义应用名与 Bundle ID。
+
+### 7) 修改标识
+
+为已存在的双开应用指定新的 Bundle ID，自动校验格式与冲突、写入 `Info.plist`、重新签名并同步更新 `~/.wechat-dual.conf`。图形界面同样支持在首页查看各应用当前 Bundle ID，并在安装时或已有实例卡片上直接修改 Bundle ID。
 
 ## 实现原理
 

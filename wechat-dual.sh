@@ -1,11 +1,14 @@
 #!/bin/bash
 # WeChat Dual-Open Manager for macOS
 # Manages a second WeChat instance
+# 图形界面：./gui/build.sh && open gui/WeChatDual.app
+# 或：./wechat-dual.sh gui
 
 set -euo pipefail
 
 SRC_APP="/Applications/WeChat.app"
 BUNDLE_ID_PREFIX="com.fring.wechat"
+ORIGINAL_BUNDLE_ID="com.tencent.xinWeChat"
 CONF="$HOME/.wechat-dual.conf"
 
 RED='\033[0;31m'
@@ -181,6 +184,55 @@ gen_bundle_id() {
     fi
 }
 
+is_valid_bundle_id() {
+    local bid="$1"
+    [[ -n "$bid" && "$bid" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+}
+
+# 检查指定 bundle ID 是否已被其他实例使用，若有则输出占用者名称
+bundle_id_owner() {
+    local target="$1"
+    local exclude="${2:-}"
+    if [[ -f "$CONF" ]]; then
+        local line n b
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ -z "$line" ]] && continue
+            n="${line%%:*}"
+            b="${line#*:}"
+            if [[ "$n" != "$exclude" && "$b" == "$target" ]]; then
+                echo "$n"
+                return 0
+            fi
+        done < "$CONF"
+    fi
+    return 1
+}
+
+# 交互式输入并校验 Bundle ID，结果写入 CHOSEN_BUNDLE_ID
+prompt_bundle_id() {
+    local default_bid="$1"
+    local exclude_name="${2:-}"
+    local candidate owner
+    while true; do
+        candidate=$(ask_input "指定 Bundle ID" "$default_bid")
+        candidate=$(echo "$candidate" | xargs)
+        if ! is_valid_bundle_id "$candidate"; then
+            error "Bundle ID 格式无效（仅支持字母、数字、点、横线和下划线，且以字母或数字开头）"
+            continue
+        fi
+        if [[ "$candidate" == "$ORIGINAL_BUNDLE_ID" ]]; then
+            error "不能使用原版微信的 Bundle ID (${ORIGINAL_BUNDLE_ID})，否则无法同时打开"
+            continue
+        fi
+        if owner=$(bundle_id_owner "$candidate" "$exclude_name"); then
+            error "Bundle ID '${candidate}' 已被 ${owner}.app 使用，请换一个"
+            continue
+        fi
+        CHOSEN_BUNDLE_ID="$candidate"
+        return 0
+    done
+}
+
 check_bundle_id() {
     local p
     p="$(plist)"
@@ -238,7 +290,6 @@ do_install() {
     fi
 
     APP_NAME="wechat2"
-    local bundle_id="$BUNDLE_ID_PREFIX"
 
     if name_exists "$APP_NAME"; then
         warn "${APP_NAME} 已存在于安装记录中，无需重复安装。"
@@ -251,6 +302,10 @@ do_install() {
         return 0
     fi
 
+    local CHOSEN_BUNDLE_ID=""
+    prompt_bundle_id "$BUNDLE_ID_PREFIX" "$APP_NAME"
+    local bundle_id="$CHOSEN_BUNDLE_ID"
+
     echo ""
     step "[1/3] 复制 WeChat.app → ${APP_NAME}.app ..."
     sudo cp -R "$SRC_APP" "$(dst_app)"
@@ -261,6 +316,7 @@ do_install() {
     info "标识符修改完成"
 
     step "[3/3] 重新签名应用..."
+    sudo chmod -R a+rX "$(dst_app)"
     sudo codesign --force --deep --sign - "$(dst_app)"
     info "签名完成"
 
@@ -329,6 +385,10 @@ do_multi_install() {
         bundle_id=$(gen_bundle_id "$user_num")
     fi
 
+    local CHOSEN_BUNDLE_ID=""
+    prompt_bundle_id "$bundle_id" "$APP_NAME"
+    bundle_id="$CHOSEN_BUNDLE_ID"
+
     if name_exists "$name"; then
         warn "名称 '$name' 已存在于安装记录中。"
         ask_confirm "是否覆盖？" || return 0
@@ -347,6 +407,7 @@ do_multi_install() {
     info "标识符修改完成"
 
     step "[3/3] 重新签名应用..."
+    sudo chmod -R a+rX "$(dst_app)"
     sudo codesign --force --deep --sign - "$(dst_app)"
     info "签名完成"
 
@@ -433,6 +494,7 @@ do_resign() {
     fi
 
     step "重新签名应用..."
+    sudo chmod -R a+rX "$(dst_app)"
     sudo codesign --force --deep --sign - "$(dst_app)"
     info "签名完成"
 
@@ -468,7 +530,7 @@ register_orphans() {
     shopt -u nullglob
 }
 
-# 显示单个已存在双开实例的状态（一行主信息，必要时第二行展示 Bundle ID）
+# 显示单个已存在双开实例的状态（始终展示当前 Bundle ID）
 print_instance_status() {
     local name="$1"
     local app="/Applications/${name}.app"
@@ -487,14 +549,16 @@ print_instance_status() {
     [[ $sig_ok -eq 0 ]]              && { issues+="${sep}签名失效";         sep=" · "; }
 
     local head
-    head=$(printf '%-22s v%s' "${name}.app" "$ver")
+    head=$(printf '%-22s v%-10s' "${name}.app" "$ver")
 
     if [[ -z "$issues" ]]; then
-        info "$head"
+        info "${head} ${DIM}${cur_id}${NC}"
     else
-        warn "${head}   ${issues}"
+        warn "${head} ${issues}"
         if [[ "$bid_state" == "mismatch" ]]; then
             echo -e "         ${YELLOW}└─${NC} 当前 Bundle ID: ${cur_id}  (应为 ${expected_id})"
+        else
+            echo -e "         ${DIM}└─ 当前 Bundle ID: ${cur_id}${NC}"
         fi
     fi
 }
@@ -503,9 +567,10 @@ do_status() {
     echo ""
 
     if check_src; then
-        local src_ver
+        local src_ver src_bid
         src_ver=$(plutil -extract CFBundleShortVersionString raw "/Applications/WeChat.app/Contents/Info.plist" 2>/dev/null || echo "未知")
-        info "$(printf '%-22s v%s' 'WeChat.app' "$src_ver")   原版"
+        src_bid=$(plutil -extract CFBundleIdentifier raw "/Applications/WeChat.app/Contents/Info.plist" 2>/dev/null || echo "未知")
+        info "$(printf '%-22s v%-10s' 'WeChat.app' "$src_ver") 原版   ${DIM}${src_bid}${NC}"
     else
         error "WeChat.app 未安装"
     fi
@@ -525,6 +590,14 @@ do_status() {
         done < "$CONF"
     fi
 
+    if ! name_exists "wechat2" && [[ -d "/Applications/wechat2.app" ]]; then
+        present_count=$((present_count + 1))
+        local w_ver w_bid
+        w_ver=$(plutil -extract CFBundleShortVersionString raw "/Applications/wechat2.app/Contents/Info.plist" 2>/dev/null || echo "未知")
+        w_bid=$(plutil -extract CFBundleIdentifier raw "/Applications/wechat2.app/Contents/Info.plist" 2>/dev/null || echo "未知")
+        warn "$(printf '%-22s v%-10s' 'wechat2.app' "$w_ver") 未纳入管理   ${DIM}${w_bid}${NC}"
+    fi
+
     if [[ -n "$missing_list" ]]; then
         local m
         while IFS= read -r m; do
@@ -536,6 +609,108 @@ do_status() {
     if [[ $present_count -eq 0 && -z "$missing_list" ]]; then
         warn "未发现双开微信实例"
     fi
+}
+
+# 指定/修改已存在双开应用的 Bundle ID
+do_set_bundle_id() {
+    echo ""
+
+    local installed_apps=()
+    if [[ -f "$CONF" ]]; then
+        local line name
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ -z "$line" ]] && continue
+            name="${line%%:*}"
+            if [[ -d "/Applications/${name}.app" ]]; then
+                installed_apps+=("$name")
+            fi
+        done < "$CONF"
+    fi
+    if ! name_exists "wechat2" && [[ -d "/Applications/wechat2.app" ]]; then
+        installed_apps+=("wechat2")
+    fi
+
+    if [[ ${#installed_apps[@]} -eq 0 ]]; then
+        error "未发现已安装的双开微信实例，请先执行安装。"
+        return 1
+    fi
+
+    local target_name=""
+    if [[ ${#installed_apps[@]} -eq 1 ]]; then
+        target_name="${installed_apps[0]}"
+    else
+        if have_gum; then
+            local options=() n cur
+            for n in "${installed_apps[@]}"; do
+                cur=$(plutil -extract CFBundleIdentifier raw "/Applications/${n}.app/Contents/Info.plist" 2>/dev/null || echo "未知")
+                options+=("${n}  (${cur})")
+            done
+            local selected=""
+            selected=$(gum choose --header "选择要修改 Bundle ID 的应用" "${options[@]}") || true
+            if [[ -z "$selected" ]]; then
+                warn "已取消"
+                return 0
+            fi
+            target_name="${selected%%  (*}"
+        else
+            echo -e "  ${BOLD}选择要修改 Bundle ID 的应用${NC}"
+            echo ""
+            local i=1 n cur
+            for n in "${installed_apps[@]}"; do
+                cur=$(plutil -extract CFBundleIdentifier raw "/Applications/${n}.app/Contents/Info.plist" 2>/dev/null || echo "未知")
+                echo -e "  ${CYAN}${BOLD}${i})${NC} ${n}.app   ${DIM}${cur}${NC}"
+                i=$((i + 1))
+            done
+            echo ""
+            local idx
+            read -rp "  请输入序号 [1-${#installed_apps[@]}]（回车取消）: " idx
+            if [[ -z "$idx" ]]; then
+                warn "已取消"
+                return 0
+            fi
+            if [[ ! "$idx" =~ ^[0-9]+$ ]] || [[ "$idx" -lt 1 || "$idx" -gt ${#installed_apps[@]} ]]; then
+                error "无效序号"
+                return 1
+            fi
+            target_name="${installed_apps[$((idx - 1))]}"
+        fi
+    fi
+
+    APP_NAME="$target_name"
+    local current_bid expected_bid default_bid
+    current_bid=$(plutil -extract CFBundleIdentifier raw "$(plist)" 2>/dev/null || echo "")
+    expected_bid=$(get_bundle_id "$APP_NAME")
+    default_bid="${current_bid:-${expected_bid:-$BUNDLE_ID_PREFIX}}"
+
+    info "目标应用: ${APP_NAME}.app"
+    info "当前 Bundle ID: ${current_bid:-未知}"
+    echo ""
+
+    local CHOSEN_BUNDLE_ID=""
+    prompt_bundle_id "$default_bid" "$APP_NAME"
+    local new_bid="$CHOSEN_BUNDLE_ID"
+
+    if [[ "$new_bid" == "$current_bid" && "$new_bid" == "$expected_bid" ]]; then
+        info "Bundle ID 未发生变化 (${new_bid})。"
+        return 0
+    fi
+
+    echo ""
+    if [[ "$new_bid" != "$current_bid" ]]; then
+        step "[1/2] 修改 Bundle Identifier → $new_bid ..."
+        sudo /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $new_bid" "$(plist)"
+        info "标识符修改完成"
+
+        step "[2/2] 重新签名应用..."
+        sudo chmod -R a+rX "$(dst_app)"
+        sudo codesign --force --deep --sign - "$(dst_app)"
+        info "签名完成"
+    fi
+
+    set_instance "$APP_NAME" "$new_bid"
+    info "已更新配置记录"
+    echo ""
+    info "修改完成！${APP_NAME}.app 当前 Bundle ID 为 ${new_bid}。"
 }
 
 do_uninstall() {
@@ -607,9 +782,10 @@ show_menu() {
     echo -e "  ${CYAN}${BOLD}4)${NC} 卸载双开   ${DIM}删除双开微信${NC}"
     echo -e "  ${CYAN}${BOLD}5)${NC} 清理残留   ${DIM}清除已删除应用的配置记录${NC}"
     echo -e "  ${CYAN}${BOLD}6)${NC} 进阶更多   ${DIM}安装更多实例（学习调试）${NC}"
+    echo -e "  ${CYAN}${BOLD}7)${NC} 修改标识   ${DIM}为已有双开应用指定 Bundle ID${NC}"
     echo -e "  ${CYAN}${BOLD}0)${NC} 退出"
     echo ""
-    echo -e "  ${DIM}PasteHub · https://pastehub.yayalu.top/${NC}"
+    echo -e "  ${DIM}个人主页: https://me.yayalu.top  ·  微信: hellogeekv${NC}"
     echo ""
 }
 
@@ -623,6 +799,7 @@ menu_choose() {
         "4) 卸载双开" \
         "5) 清理残留" \
         "6) 进阶更多" \
+        "7) 修改标识" \
         "0) 退出") || true
     if [[ -z "$selected" ]]; then
         echo ""
@@ -631,7 +808,29 @@ menu_choose() {
     echo "${selected%%)*}"
 }
 
+script_dir() {
+    local source="${BASH_SOURCE[0]}"
+    while [[ -L "$source" ]]; do
+        local dir
+        dir=$(cd -P "$(dirname "$source")" && pwd)
+        source=$(readlink "$source")
+        [[ "$source" != /* ]] && source="$dir/$source"
+    done
+    cd -P "$(dirname "$source")" && pwd
+}
+
 main() {
+    if [[ "${1:-}" == "gui" || "${1:-}" == "--gui" ]]; then
+        local app
+        app="$(script_dir)/gui/WeChatDual.app"
+        if [[ ! -d "$app" ]]; then
+            error "图形界面尚未构建。请先运行: $(script_dir)/gui/build.sh"
+            exit 1
+        fi
+        open "$app"
+        exit 0
+    fi
+
     register_orphans
     load_name
     while true; do
@@ -642,12 +841,12 @@ main() {
         echo ""
         local choice
         if have_gum; then
-            echo -e "  ${DIM}PasteHub · https://pastehub.yayalu.top/${NC}"
+            echo -e "  ${DIM}个人主页: https://me.yayalu.top  ·  微信: hellogeekv${NC}"
             echo ""
             choice=$(menu_choose)
         else
             show_menu
-            read -rp "  输入选项 [0-6]: " choice
+            read -rp "  输入选项 [0-7]: " choice
         fi
         case "${choice}" in
             1) do_install ;;
@@ -656,6 +855,7 @@ main() {
             4) do_uninstall ;;
             5) do_cleanup ;;
             6) do_multi_install ;;
+            7) do_set_bundle_id ;;
             0) echo ""; info "再见！"; exit 0 ;;
             "") continue ;;
             *) warn "无效选项" ;;
